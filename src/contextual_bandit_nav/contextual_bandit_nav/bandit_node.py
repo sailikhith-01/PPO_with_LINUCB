@@ -1,4 +1,3 @@
-cat << 'EOF' > ~/ros2_ws/src/contextual_bandit_nav/contextual_bandit_nav/bandit_node.py
 #!/usr/bin/env python3
 import csv
 import math
@@ -221,5 +220,3 @@ def main(args=None):
 
 if __name__ == '__main__':
     main()
-EOF
-chmod +x ~/ros2_ws/src/contextual_bandit_nav/contextual_bandit_nav/bandit_node.py

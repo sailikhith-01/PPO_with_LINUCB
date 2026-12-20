@@ -1,4 +1,3 @@
-cat << 'EOF' > ~/ros2_ws/src/contextual_bandit_nav/setup.py
 from setuptools import find_packages, setup
 
 package_name = 'contextual_bandit_nav'
@@ -25,4 +24,3 @@ setup(
         ],
     },
 )
-EOF
