@@ -5,7 +5,7 @@ import os
 import pickle
 import numpy as np
 
-import rclpy
+import rclpy #ROS Client Library for PYthon
 from rclpy.node import Node
 from sensor_msgs.msg import LaserScan
 from geometry_msgs.msg import TwistStamped
@@ -25,8 +25,8 @@ class ContextualBanditNav(Node):
         self.actions = [
             (0.22, 0.0),   # Arm 0: Fast Forward
             (0.10, 0.0),   # Arm 1: Slow Forward
-            (0.08, 0.6),   # Arm 2: Turn Left
-            (0.08, -0.6),  # Arm 3: Turn Right
+            (0.05, 0.85),   # Arm 2: Turn Left
+            (0.05, -0.85),  # Arm 3: Turn Right
         ]
         self.n_arms = len(self.actions)
         self.n_features = 4  # [bias, front_dist, left_dist, right_dist]
@@ -138,13 +138,24 @@ class ContextualBanditNav(Node):
     def calculate_reward(self, front, left, right, action_taken):
         """Computes reward from sanitized (pre-dropout) sector distances."""
         linear_x, angular_z = self.actions[action_taken]
+        min_side = min(left, right)
 
+        # True frontal obstacle / near-collision
         if front < 0.22:
             return -10.0
-        elif min(front, left, right) < 0.35:
-            return 1.5 if abs(angular_z) > 0 else -3.0
-        else:
-            return linear_x * 10.0
+
+        # Front is fairly open, but a pillar/wall is close on one side
+        if front >= 0.60 and min_side < 0.35:
+            if abs(angular_z) > 0.2:
+                return 0.5
+            return -0.5
+
+        # Tighter overall corridor
+        if min(front, min_side) < 0.35:
+            return 1.0 if abs(angular_z) > 0.2 else -1.5
+
+        # Safe open space: reward forward progress
+        return linear_x * 10.0
 
     def update_model(self, action, x, reward):
         """Online update of LinUCB matrices."""
@@ -224,4 +235,3 @@ def main(args=None):
 
 if __name__ == '__main__':
     main()
-    
