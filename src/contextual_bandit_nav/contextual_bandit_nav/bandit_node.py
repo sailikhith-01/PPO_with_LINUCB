@@ -8,7 +8,7 @@ import numpy as np
 import rclpy
 from rclpy.node import Node
 from sensor_msgs.msg import LaserScan
-from geometry_msgs.msg import Twist
+from geometry_msgs.msg import TwistStamped
 
 
 class ContextualBanditNav(Node):
@@ -19,7 +19,7 @@ class ContextualBanditNav(Node):
         self.scan_sub = self.create_subscription(
             LaserScan, '/scan', self.scan_callback, 10
         )
-        self.cmd_pub = self.create_publisher(Twist, '/cmd_vel', 10)
+        self.cmd_pub = self.create_publisher(TwistStamped, '/cmd_vel', 10)
 
         # Actions: (linear_x, angular_z)
         self.actions = [
@@ -32,7 +32,7 @@ class ContextualBanditNav(Node):
         self.n_features = 4  # [bias, front_dist, left_dist, right_dist]
 
         # LinUCB Hyperparameters
-        self.alpha = 0.5  # Exploration parameter
+        self.alpha = 0.5
 
         # Paths for CSV Logs & Model Saving
         self.ws_dir = os.path.expanduser('~/ros2_ws')
@@ -72,20 +72,24 @@ class ContextualBanditNav(Node):
         self.cumulative_reward = 0.0
 
         # Noise Injection Config
-        self.noise_std = 0.05       # Gaussian noise standard deviation (meters)
-        self.dropout_prob = 0.05    # 5% chance of false/invalid reading
+        self.noise_std = 0.03       # Gaussian noise std (meters)
+        self.dropout_prob = 0.02    # 2% chance of false/invalid reading
 
-        self.get_logger().info('Contextual Bandit Navigation Node Started!')
+        self.get_logger().info('Contextual Bandit Navigation Node Started (TwistStamped)!')
+
+    def sanitize_ranges(self, ranges):
+        cleaned = []
+        for r in ranges:
+            if math.isnan(r) or math.isinf(r):
+                cleaned.append(3.5)
+            else:
+                cleaned.append(float(np.clip(r, 0.05, 3.5)))
+        return cleaned
 
     def add_sensor_noise(self, ranges):
         """Injects realistic sensor noise and false values into LiDAR scan."""
         noisy = []
         for r in ranges:
-            if math.isnan(r) or math.isinf(r):
-                noisy.append(3.5)
-                continue
-
-            # Random dropout / false value
             if np.random.rand() < self.dropout_prob:
                 noisy.append(float(np.random.choice([0.05, 3.5])))
             else:
@@ -93,27 +97,31 @@ class ContextualBanditNav(Node):
                 noisy.append(float(np.clip(val, 0.05, 3.5)))
         return noisy
 
-    def extract_context(self, ranges):
-        """Extracts normalized [bias, front, left, right] vector from 360° scan."""
+    def extract_sectors(self, ranges):
+        """Extracts normalized [bias, front, left, right] vector + sector distances."""
         n = len(ranges)
         if n == 0:
-            return np.array([[1.0], [1.0], [1.0], [1.0]])
+            return np.array([[1.0], [1.0], [1.0], [1.0]]), 3.5, 3.5, 3.5
 
-        # Divide angles for TurtleBot3 LiDAR (0 deg = front)
         front_idx = list(range(0, min(30, n))) + list(range(max(0, n - 30), n))
         left_idx = list(range(min(30, n), min(110, n)))
         right_idx = list(range(max(0, n - 110), max(0, n - 30)))
 
-        front = min([ranges[i] for i in front_idx]) if front_idx else 3.5
-        left = min([ranges[i] for i in left_idx]) if left_idx else 3.5
-        right = min([ranges[i] for i in right_idx]) if right_idx else 3.5
+        def sector_dist(idxs):
+            vals = [ranges[i] for i in idxs if i < n]
+            if not vals:
+                return 3.5
+            return float(np.percentile(vals, 10))
 
-        # Normalize distances to [0, 1] range (max range = 3.5m)
+        front = sector_dist(front_idx)
+        left = sector_dist(left_idx)
+        right = sector_dist(right_idx)
+
         x = np.array([
-            [1.0],            # Bias term
+            [1.0],
             [front / 3.5],
             [left / 3.5],
-            [right / 3.5]
+            [right / 3.5],
         ])
         return x, front, left, right
 
@@ -128,18 +136,14 @@ class ContextualBanditNav(Node):
         return int(np.argmax(p_values))
 
     def calculate_reward(self, front, left, right, action_taken):
-        """Computes reward based on safety (obstacle clearance) and forward progress."""
-        min_dist = min(front, left, right)
+        """Computes reward from sanitized (pre-dropout) sector distances."""
         linear_x, angular_z = self.actions[action_taken]
 
-        if min_dist < 0.22:
-            # Collision or very close to obstacle
+        if front < 0.22:
             return -10.0
-        elif min_dist < 0.40:
-            # Danger zone: reward turning away, penalize moving fast
-            return 1.0 if abs(angular_z) > 0 else -3.0
+        elif min(front, left, right) < 0.35:
+            return 1.5 if abs(angular_z) > 0 else -3.0
         else:
-            # Safe zone: reward forward speed
             return linear_x * 10.0
 
     def update_model(self, action, x, reward):
@@ -161,16 +165,25 @@ class ContextualBanditNav(Node):
             pickle.dump({'A': self.A, 'b': self.b}, f)
         self.get_logger().info(f'Saved trained model to {self.model_path}')
 
+    def publish_cmd(self, linear_x, angular_z):
+        msg = TwistStamped()
+        msg.header.stamp = self.get_clock().now().to_msg()
+        msg.header.frame_id = 'base_link'
+        msg.twist.linear.x = float(linear_x)
+        msg.twist.angular.z = float(angular_z)
+        self.cmd_pub.publish(msg)
+
     def scan_callback(self, msg):
-        # 1. Add noise / false values to raw LiDAR scan
-        noisy_ranges = self.add_sensor_noise(msg.ranges)
+        clean_ranges = self.sanitize_ranges(msg.ranges)
+        _, clean_front, clean_left, clean_right = self.extract_sectors(clean_ranges)
 
-        # 2. Extract context vector
-        context, front, left, right = self.extract_context(noisy_ranges)
+        noisy_ranges = self.add_sensor_noise(clean_ranges)
+        context, front, left, right = self.extract_sectors(noisy_ranges)
 
-        # 3. If previous step exists, compute reward & update model online
         if self.prev_context is not None and self.prev_action is not None:
-            reward = self.calculate_reward(front, left, right, self.prev_action)
+            reward = self.calculate_reward(
+                clean_front, clean_left, clean_right, self.prev_action
+            )
             self.update_model(self.prev_action, self.prev_context, reward)
 
             self.step_count += 1
@@ -184,24 +197,15 @@ class ContextualBanditNav(Node):
                     f'Total: {self.cumulative_reward:.2f}'
                 )
 
-        # 4. Choose next action using LinUCB
         action = self.choose_action(context)
+        lin_x, ang_z = self.actions[action]
+        self.publish_cmd(lin_x, ang_z)
 
-        # 5. Publish velocity command to robot
-        twist = Twist()
-        twist.linear.x = float(self.actions[action][0])
-        twist.angular.z = float(self.actions[action][1])
-        self.cmd_pub.publish(twist)
-
-        # Save for next iteration update
         self.prev_context = context
         self.prev_action = action
 
     def stop_robot(self):
-        twist = Twist()
-        twist.linear.x = 0.0
-        twist.angular.z = 0.0
-        self.cmd_pub.publish(twist)
+        self.publish_cmd(0.0, 0.0)
 
 
 def main(args=None):
@@ -220,3 +224,4 @@ def main(args=None):
 
 if __name__ == '__main__':
     main()
+    
