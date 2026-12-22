@@ -23,16 +23,17 @@ class ContextualBanditNav(Node):
 
         # Actions: (linear_x, angular_z)
         self.actions = [
-            (0.22, 0.0),   # Arm 0: Fast Forward
-            (0.10, 0.0),   # Arm 1: Slow Forward
+            (0.22, 0.0),    # Arm 0: Fast Forward
+            (0.10, 0.0),    # Arm 1: Slow Forward
             (0.05, 0.85),   # Arm 2: Turn Left
             (0.05, -0.85),  # Arm 3: Turn Right
+            (-0.12, 0.65),  # Arm 4: Reverse + Pivot (wall escape)
         ]
         self.n_arms = len(self.actions)
         self.n_features = 4  # [bias, front_dist, left_dist, right_dist]
 
         # LinUCB Hyperparameters
-        self.alpha = 0.5
+        self.alpha = 1.3
 
         # Paths for CSV Logs & Model Saving
         self.ws_dir = os.path.expanduser('~/ros2_ws')
@@ -190,7 +191,7 @@ class ContextualBanditNav(Node):
 
         noisy_ranges = self.add_sensor_noise(clean_ranges)
         context, front, left, right = self.extract_sectors(noisy_ranges)
-
+        
         if self.prev_context is not None and self.prev_action is not None:
             reward = self.calculate_reward(
                 clean_front, clean_left, clean_right, self.prev_action
@@ -207,6 +208,16 @@ class ContextualBanditNav(Node):
                     f'Action: {self.prev_action} | Reward: {reward:.2f} | '
                     f'Total: {self.cumulative_reward:.2f}'
                 )
+        
+        # Safety override if pinned against a wall/obstacle
+        if clean_front < 0.24:
+            action = 4  # Reverse + Pivot escape arm
+            lin_x, ang_z = self.actions[action]
+            self.publish_cmd(lin_x, ang_z)
+            # Still record a negative update on the previous action if it drove into the wall
+            self.prev_context = None
+            self.prev_action = None
+            return
 
         action = self.choose_action(context)
         lin_x, ang_z = self.actions[action]
