@@ -73,8 +73,8 @@ class ContextualBanditNav(Node):
         self.cumulative_reward = 0.0
 
         # Noise Injection Config
-        self.noise_std = 0.03       # Gaussian noise std (meters)
-        self.dropout_prob = 0.02    # 2% chance of false/invalid reading
+        self.noise_std = 0.0       # Gaussian noise std (meters)
+        self.dropout_prob = 0.0    # 2% chance of false/invalid reading
 
         self.get_logger().info('Contextual Bandit Navigation Node Started (TwistStamped)!')
 
@@ -178,12 +178,17 @@ class ContextualBanditNav(Node):
         self.get_logger().info(f'Saved trained model to {self.model_path}')
 
     def publish_cmd(self, linear_x, angular_z):
+        if not rclpy.ok():
+            return
         msg = TwistStamped()
         msg.header.stamp = self.get_clock().now().to_msg()
         msg.header.frame_id = 'base_link'
         msg.twist.linear.x = float(linear_x)
         msg.twist.angular.z = float(angular_z)
-        self.cmd_pub.publish(msg)
+        try:
+            self.cmd_pub.publish(msg)
+        except Exception:
+            pass
 
     def scan_callback(self, msg):
         clean_ranges = self.sanitize_ranges(msg.ranges)
@@ -238,10 +243,15 @@ def main(args=None):
     except KeyboardInterrupt:
         node.get_logger().info('Shutting down node...')
     finally:
-        node.stop_robot()
+        try:
+            if rclpy.ok():
+                node.stop_robot()
+        except Exception:
+            pass
         node.save_model()
-        node.destroy_node()
-        rclpy.shutdown()
+        if rclpy.ok():
+            node.destroy_node()
+            rclpy.shutdown()
 
 
 if __name__ == '__main__':
