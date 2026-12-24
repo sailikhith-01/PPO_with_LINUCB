@@ -24,8 +24,35 @@ SECTOR_PERCENTILE = 10.0
 ESCAPE_ARM_INDEX = 4
 SAFETY_OVERRIDE_FRONT_DIST = 0.24
 
+# Post-obstacle / recovery behavior
+OBSTACLE_TRIGGER_DIST = 0.45       # Entering "just encountered an obstacle" state
+ESCAPE_HOLD_STEPS = 4              # Minimum ticks to hold reverse/pivot after override
+POST_ESCAPE_COOLDOWN_STEPS = 6     # Window where LinUCB is evaluated in recovery mode
+WALL_LOOP_PENALTY_STREAK = 25      # Penalize repetitive single-arm / wall-edge streaks
+
+# Keep LinUCB from going 100% greedy forever
+MIN_ALPHA = 0.35
+ALPHA_DECAY = 0.9995               # Or keep fixed if doing ablations
+
 # LinUCB hyperparameters
-DEFAULT_ALPHA = 1.3
+DEFAULT_ALPHA = 1.6
+
+# Reward & clearance thresholds
+COLLISION_FRONT_DIST = 0.22
+OPEN_FRONT_THRESHOLD = 0.60
+SIDE_CLEARANCE_THRESHOLD = 0.35
+TIGHT_SIDE_THRESHOLD = 0.26
+TURN_ANGULAR_THRESHOLD = 0.20
+
+# Reward weights
+COLLISION_PENALTY = -10.0
+ESCAPE_ARM_REWARD = -2.0
+WALL_HUG_PENALTY = -1.2
+SIDE_TURN_REWARD = 0.20
+SIDE_STRAIGHT_PENALTY = -0.5
+CORRIDOR_TURN_REWARD = 0.25
+CORRIDOR_STRAIGHT_PENALTY = -1.5
+FORWARD_REWARD_SCALE = 10.0
 
 # Default sensor noise injection (for ablations)
 DEFAULT_NOISE_STD = 0.03

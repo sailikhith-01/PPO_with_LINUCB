@@ -64,6 +64,9 @@ class ContextualBanditNav(Node):
         self.prev_action = None
         self.step_count = 0
         self.cumulative_reward = 0.0
+        self.escape_ticks_remaining = 0
+        self.post_obstacle_ticks = 0
+        self.last_was_obstacle = False
 
         self.get_logger().info(
             'Contextual Bandit Navigation Node Started (modular TwistStamped)!'

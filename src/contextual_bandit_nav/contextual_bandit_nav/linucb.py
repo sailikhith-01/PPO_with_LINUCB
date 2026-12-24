@@ -25,6 +25,29 @@ class LinUCBModel:
             scores.append(ucb)
         return int(np.argmax(scores))
 
+    def choose_recovery_action(self, x, front, left, right, alpha_override=None):
+        alpha = self.alpha if alpha_override is None else alpha_override
+        scores = []
+        for a in range(self.n_arms):
+            a_inv = np.linalg.inv(self.A[a])
+            theta = a_inv @ self.b[a]
+            ucb = float((theta.T @ x) + alpha * np.sqrt(x.T @ a_inv @ x))
+
+            # Geometry-aware tie-breakers for post-obstacle recovery
+            if a == 2:      # Turn Left
+                ucb += 0.6 if left > right + 0.05 else -0.2
+            elif a == 3:    # Turn Right
+                ucb += 0.6 if right > left + 0.05 else -0.2
+            elif a == 1:    # Slow Forward
+                ucb += 0.4 if 0.40 <= front < 0.90 else -0.4
+            elif a == 4:    # Reverse + Pivot
+                ucb += 0.8 if (front < 0.30 and min(left, right) < 0.30) else -1.0
+            elif a == 0:    # Fast Forward
+                ucb -= 1.2 if front < 0.85 else 0.0
+
+            scores.append(ucb)
+        return int(np.argmax(scores))
+
     def update(self, action, x, reward):
         self.A[action] += x @ x.T
         self.b[action] += reward * x
