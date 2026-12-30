@@ -1,0 +1,1181 @@
+# PROJECT_DOCUMENTATION: contextual_bandit_nav
+
+## 1. Project Overview and Environment
+
+### 1.1 Project goal
+
+`contextual_bandit_nav` is a ROS 2 Python package for autonomous TurtleBot3 `burger` navigation and obstacle avoidance in Gazebo. It uses an online Linear Upper Confidence Bound (LinUCB) contextual-bandit model.
+
+At each `/scan` update, the node:
+
+1. Reads a `sensor_msgs/msg/LaserScan`.
+2. Builds a 4-value context:
+
+```text
+[bias, normalized_front_distance, normalized_left_distance, normalized_right_distance]
+```
+
+3. Chooses one of five fixed motion actions:
+
+| Arm | `linear.x` (m/s) | `angular.z` (rad/s) | Meaning |
+|---|---:|---:|---|
+| 0 | 0.22 | 0.00 | Fast forward |
+| 1 | 0.10 | 0.00 | Slow forward |
+| 2 | 0.05 | 0.85 | Turn left |
+| 3 | 0.05 | -0.85 | Turn right |
+| 4 | -0.12 | 0.65 | Reverse and pivot / escape |
+
+4. Publishes `geometry_msgs/msg/TwistStamped` on `/cmd_vel`. The stamped message is important in ROS 2 Jazzy because mixed use of plain `Twist` and `TwistStamped` can make the `/cmd_vel` topic or bridge receive an incompatible message type.
+5. Calculates a reward using clean LiDAR distances.
+6. Updates the selected arm's LinUCB `A` and `b`.
+7. Writes per-step telemetry to `~/ros2_ws/logs/bandit_data.csv`.
+8. Saves the learned model to `~/ros2_ws/models/bandit_model.pkl` at shutdown.
+
+### 1.2 Environment
+
+| Component | Project environment |
+|---|---|
+| OS | WSL2, Ubuntu 24.04 |
+| ROS | ROS 2 Jazzy |
+| Simulator | Gazebo using `gz-sim` / `turtlebot3_gazebo` |
+| Robot | TurtleBot3 Burger |
+| Language | Python 3 |
+| Build tooling | `colcon`, `ament_python`, setuptools |
+
+### 1.3 Key parameters
+
+- Context dimension: 4 features.
+- Number of arms: 5.
+- Maximum LiDAR range: `3.5 m`.
+- Minimum clipped range: `0.05 m`.
+- Default Gaussian noise standard deviation: `0.03 m`.
+- Default dropout probability: `0.02`.
+- Dropout replaces a reading with `0.05 m` or `3.5 m`.
+- Sector values use the 10th percentile.
+- The clean front safety override is `0.24 m`.
+- Default LinUCB exploration value: `alpha = 1.6`.
+- Telemetry is stored in CSV format.
+- The model is stored with Python `pickle`.
+
+---
+
+## 2. Latest Workspace and Package Folder Structure
+
+### 2.1 Complete workspace tree
+
+```text
+~/ros2_ws/
+├── .git/
+├── .gitignore
+├── PROJECT_DOCUMENTATION.doc
+├── plot_bandit.py
+├── src/
+│   └── contextual_bandit_nav/
+│       ├── package.xml
+│       ├── setup.py
+│       ├── setup.cfg
+│       ├── resource/
+│       │   └── contextual_bandit_nav
+│       ├── contextual_bandit_nav/
+│       │   ├── __init__.py
+│       │   ├── config.py
+│       │   ├── sensors.py
+│       │   ├── rewards.py
+│       │   ├── linucb.py
+│       │   ├── logger.py
+│       │   ├── bandit_node.py
+│       │   └── __pycache__/
+│       └── test/
+│           ├── test_copyright.py
+│           ├── test_flake8.py
+│           └── test_pep257.py
+├── build/
+│   └── contextual_bandit_nav/
+│       ├── build/lib/contextual_bandit_nav/
+│       ├── contextual_bandit_nav.egg-info/
+│       ├── share/contextual_bandit_nav/
+│       ├── prefix_override/
+│       ├── colcon_build.rc
+│       └── install.log
+├── install/
+│   ├── setup.bash
+│   ├── setup.sh
+│   └── contextual_bandit_nav/
+│       ├── lib/contextual_bandit_nav/bandit_node
+│       ├── lib/python3.12/site-packages/contextual_bandit_nav/
+│       └── share/contextual_bandit_nav/
+├── log/
+│   ├── COLCON_IGNORE
+│   ├── latest_build/
+│   ├── latest/
+│   └── build_<timestamp>/
+│       ├── contextual_bandit_nav/
+│       ├── events.log
+│       ├── logger_all.log
+│       └── streams.log
+├── logs/
+│   └── bandit_data.csv
+├── models/
+│   └── bandit_model.pkl
+├── archive_good_run/
+│   ├── bandit_data_1.csv
+│   ├── bandit_data_2.csv
+│   ├── bandit_plots_1.png
+│   └── bandit_plots_2.png
+└── archive_bad_run/
+    ├── bandit_data_0.csv
+    ├── bandit_data_1.csv
+    └── bandit_data_2.csv
+```
+
+### 2.2 Package source tree
+
+```text
+~/ros2_ws/src/contextual_bandit_nav/
+├── package.xml
+├── setup.py
+├── setup.cfg
+├── resource/
+│   └── contextual_bandit_nav
+├── contextual_bandit_nav/
+│   ├── __init__.py
+│   ├── config.py
+│   ├── sensors.py
+│   ├── rewards.py
+│   ├── linucb.py
+│   ├── logger.py
+│   └── bandit_node.py
+└── test/
+    ├── test_copyright.py
+    ├── test_flake8.py
+    └── test_pep257.py
+```
+
+### 2.3 Responsibility of each file
+
+| File or directory | Responsibility |
+|---|---|
+| `package.xml` | ROS package metadata and dependencies. |
+| `setup.py` | Python package installation and `bandit_node` entry point. |
+| `setup.cfg` | ROS/ament executable installation layout. |
+| `resource/contextual_bandit_nav` | ament package-resource marker. |
+| `__init__.py` | Marks the source directory as a Python package; currently empty. |
+| `config.py` | Central actions, thresholds, reward values, noise defaults, and paths. |
+| `sensors.py` | Sanitizes LiDAR, injects noise/dropout, extracts sectors, and creates context. |
+| `rewards.py` | Computes a reward from clean geometry and the selected action. |
+| `linucb.py` | Implements LinUCB, updates, shape checking, loading, and saving. |
+| `logger.py` | Appends per-step telemetry to CSV. |
+| `bandit_node.py` | ROS subscriptions/publisher, callbacks, learning loop, safety, and shutdown. |
+| `test/` | Generated ament copyright, flake8, and docstring tests. |
+| `plot_bandit.py` | Reads a CSV and generates three plots. |
+
+### 2.4 `log/` versus `logs/`
+
+| Directory | Meaning |
+|---|---|
+| `~/ros2_ws/log/` | Singular `log/`: auto-generated `colcon` build/test output, timestamped command logs, event logs, and build streams. |
+| `~/ros2_ws/logs/` | Plural `logs/`: runtime telemetry owned by `TelemetryLogger`, containing `bandit_data.csv`. |
+
+Do not confuse them. Deleting build output should target `log/`/`build/`/`install/`; deleting a run's results should target `logs/` and `models/`.
+
+---
+
+## 3. Line-by-Line Code Explanation
+
+## 3.1 `package.xml`
+
+### Complete verbatim code
+
+```xml
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>contextual_bandit_nav</name>
+  <version>0.0.1</version>
+  <description>Contextual Bandit Navigation using ROS 2 and Gazebo</description>
+  <maintainer email="likhith@todo.todo">likhith</maintainer>
+  <license>Apache-2.0</license>
+
+  <depend>rclpy</depend>
+  <depend>sensor_msgs</depend>
+  <depend>geometry_msgs</depend>
+
+  <test_depend>ament_copyright</test_depend>
+  <test_depend>ament_flake8</test_depend>
+  <test_depend>ament_pep257</test_depend>
+  <test_depend>python3-pytest</test_depend>
+
+  <export>
+    <build_type>ament_python</build_type>
+  </export>
+</package>
+```
+
+### Explanation
+
+- The XML declarations identify the ROS package format.
+- `<name>` is the unique package name used by `colcon` and `ros2 run`.
+- `0.0.1` is the package version.
+- `rclpy` provides the ROS Python API.
+- `sensor_msgs` provides `LaserScan`.
+- `geometry_msgs` provides `TwistStamped`.
+- The test dependencies support generated ament quality tests.
+- `ament_python` tells ROS to build this as a Python package.
+
+## 3.2 `setup.py`
+
+### Complete verbatim code
+
+```python
+from setuptools import find_packages, setup
+
+package_name = 'contextual_bandit_nav'
+
+setup(
+    name=package_name,
+    version='0.0.1',
+    packages=find_packages(exclude=['test']),
+    data_files=[
+        ('share/ament_index/resource_index/packages',
+            ['resource/' + package_name]),
+        ('share/' + package_name, ['package.xml']),
+    ],
+    install_requires=['setuptools'],
+    zip_safe=True,
+    maintainer='likhith',
+    maintainer_email='likhith@todo.todo',
+    description='Contextual Bandit Navigation using ROS 2 and Gazebo',
+    license='Apache-2.0',
+    tests_require=['pytest'],
+    entry_points={
+        'console_scripts': [
+            'bandit_node = contextual_bandit_nav.bandit_node:main',
+        ],
+    },
+)
+```
+
+### Explanation
+
+- `find_packages(exclude=['test'])` discovers source modules while excluding test code from installation.
+- `data_files` installs the ament marker and `package.xml`.
+- `zip_safe=True` is the setuptools packaging indication for this layout.
+- `entry_points.console_scripts` creates `bandit_node` and connects it to `contextual_bandit_nav.bandit_node:main`.
+- This makes `ros2 run contextual_bandit_nav bandit_node` resolve to `main()` after package installation.
+
+## 3.3 `contextual_bandit_nav/__init__.py`
+
+### Complete verbatim code
+
+```python
+```
+
+The file is zero bytes. It marks `contextual_bandit_nav/` as a Python package and lets relative imports such as `from .config import ...` work.
+
+## 3.4 `contextual_bandit_nav/config.py`
+
+### Complete verbatim code
+
+```python
+import os
+
+# Actions: (linear_x, angular_z)
+ACTIONS = [
+    (0.22, 0.0),    # Arm 0: Fast Forward
+    (0.10, 0.0),    # Arm 1: Slow Forward
+    (0.05, 0.85),   # Arm 2: Turn Left
+    (0.05, -0.85),  # Arm 3: Turn Right
+    (-0.12, 0.65),  # Arm 4: Reverse + Pivot (wall escape)
+]
+
+N_ARMS = len(ACTIONS)
+N_FEATURES = 4  # [bias, front_dist, left_dist, right_dist]
+
+# LiDAR & normalization settings
+MAX_RANGE = 3.5
+MIN_RANGE = 0.05
+FRONT_SECTOR_WIDTH = 30
+SIDE_SECTOR_INNER = 30
+SIDE_SECTOR_OUTER = 110
+SECTOR_PERCENTILE = 10.0
+
+# Safety override
+ESCAPE_ARM_INDEX = 4
+SAFETY_OVERRIDE_FRONT_DIST = 0.24
+
+# Post-obstacle / recovery behavior
+OBSTACLE_TRIGGER_DIST = 0.45       # Entering "just encountered an obstacle" state
+ESCAPE_HOLD_STEPS = 4              # Minimum ticks to hold reverse/pivot after override
+POST_ESCAPE_COOLDOWN_STEPS = 6     # Window where LinUCB is evaluated in recovery mode
+WALL_LOOP_PENALTY_STREAK = 25      # Penalize repetitive single-arm / wall-edge streaks
+
+# Keep LinUCB from going 100% greedy forever
+MIN_ALPHA = 0.35
+ALPHA_DECAY = 0.9995               # Or keep fixed if doing ablations
+
+# LinUCB hyperparameters
+DEFAULT_ALPHA = 1.6
+
+# Reward & clearance thresholds
+COLLISION_FRONT_DIST = 0.22
+OPEN_FRONT_THRESHOLD = 0.60
+SIDE_CLEARANCE_THRESHOLD = 0.35
+TIGHT_SIDE_THRESHOLD = 0.26
+TURN_ANGULAR_THRESHOLD = 0.20
+
+# Reward weights
+COLLISION_PENALTY = -10.0
+ESCAPE_ARM_REWARD = -2.0
+WALL_HUG_PENALTY = -1.2
+SIDE_TURN_REWARD = 0.20
+SIDE_STRAIGHT_PENALTY = -0.5
+CORRIDOR_TURN_REWARD = 0.25
+CORRIDOR_STRAIGHT_PENALTY = -1.5
+FORWARD_REWARD_SCALE = 10.0
+
+# Default sensor noise injection (for ablations)
+DEFAULT_NOISE_STD = 0.03
+DEFAULT_DROPOUT_PROB = 0.02
+
+# Paths
+WS_DIR = os.path.expanduser('~/ros2_ws')
+LOG_DIR = os.path.join(WS_DIR, 'logs')
+MODEL_DIR = os.path.join(WS_DIR, 'models')
+CSV_FILENAME = 'bandit_data.csv'
+MODEL_FILENAME = 'bandit_model.pkl'
+```
+
+### Explanation
+
+- `ACTIONS` is the fixed discrete action set. LinUCB chooses an index, and `bandit_node.py` maps that index to linear/angular velocities.
+- `N_ARMS = len(ACTIONS)` keeps arm count synchronized with the action list.
+- `N_FEATURES = 4` matches the context shape.
+- `MAX_RANGE` and `MIN_RANGE` clamp and normalize ranges.
+- `FRONT_SECTOR_WIDTH = 30` covers the beginning and end of the circular ray array to represent the front sector.
+- `SIDE_SECTOR_INNER/OUTER` define side sector indexes.
+- `SECTOR_PERCENTILE = 10.0` makes the sector use a conservative low percentile.
+- `ESCAPE_ARM_INDEX = 4` identifies the reverse/pivot arm.
+- `SAFETY_OVERRIDE_FRONT_DIST = 0.24` is the hard direct-control threshold.
+- `OBSTACLE_TRIGGER_DIST`, hold steps, cooldown steps, and wall-loop streak are recovery and anti-loop configuration values.
+- `MIN_ALPHA` and `ALPHA_DECAY` are retention/exploration knobs, although the current action chooser does not apply decay.
+- `DEFAULT_ALPHA = 1.6` is used by the live model to keep exploration stronger.
+- Reward thresholds make one policy interpretation: collision, open, corridor, tight side, and turning.
+- `ESCAPE_ARM_REWARD = -2.0` discourages voluntary reverse/pivot under ordinary geometry.
+- `WALL_HUG_PENALTY = -1.2` penalizes low side clearance.
+- `FORWARD_REWARD_SCALE = 10.0` makes open forward motion give a reward proportional to `linear_x`.
+- `DEFAULT_NOISE_STD` and `DEFAULT_DROPOUT_PROB` allow ablation runs.
+- `WS_DIR` expands `~` to `/home/likhith`, and the remaining path constants build the telemetry and model locations.
+
+## 3.5 `contextual_bandit_nav/sensors.py`
+
+### Complete verbatim code
+
+```python
+import math
+import numpy as np
+
+from .config import (
+    FRONT_SECTOR_WIDTH,
+    MAX_RANGE,
+    MIN_RANGE,
+    SECTOR_PERCENTILE,
+    SIDE_SECTOR_INNER,
+    SIDE_SECTOR_OUTER,
+)
+
+
+def sanitize_ranges(ranges, max_range=MAX_RANGE, min_range=MIN_RANGE):
+    """Replaces NaN/Inf with max_range and clips valid readings."""
+    cleaned = []
+    for r in ranges:
+        if math.isnan(r) or math.isinf(r):
+            cleaned.append(float(max_range))
+        else:
+            cleaned.append(float(np.clip(r, min_range, max_range)))
+    return cleaned
+
+
+def add_sensor_noise(ranges, noise_std=0.03, dropout_prob=0.02, max_range=MAX_RANGE, min_range=MIN_RANGE):
+    """Injects Gaussian range noise and occasional extreme dropout values."""
+    if noise_std <= 0.0 and dropout_prob <= 0.0:
+        return list(ranges)
+
+    noisy = []
+    for r in ranges:
+        if dropout_prob > 0.0 and np.random.rand() < dropout_prob:
+            noisy.append(float(np.random.choice([min_range, max_range])))
+        else:
+            val = r + np.random.normal(0.0, noise_std) if noise_std > 0.0 else r
+            noisy.append(float(np.clip(val, min_range, max_range)))
+    return noisy
+
+
+def extract_sectors(ranges, max_range=MAX_RANGE):
+    """Extracts normalized [bias, front, left, right] vector + sector distances."""
+    n = len(ranges)
+    if n == 0:
+        return np.array([[1.0], [1.0], [1.0], [1.0]]), max_range, max_range, max_range
+
+    front_idx = (
+        list(range(0, min(FRONT_SECTOR_WIDTH, n)))
+        + list(range(max(0, n - FRONT_SECTOR_WIDTH), n))
+    )
+    left_idx = list(range(min(SIDE_SECTOR_INNER, n), min(SIDE_SECTOR_OUTER, n)))
+    right_idx = list(range(max(0, n - SIDE_SECTOR_OUTER), max(0, n - SIDE_SECTOR_INNER)))
+
+    def sector_dist(idxs):
+        vals = [ranges[i] for i in idxs if i < n]
+        if not vals:
+            return float(max_range)
+        return float(np.percentile(vals, SECTOR_PERCENTILE))
+
+    front = sector_dist(front_idx)
+    left = sector_dist(left_idx)
+    right = sector_dist(right_idx)
+
+    context = np.array([
+        [1.0],
+        [front / max_range],
+        [left / max_range],
+        [right / max_range],
+    ])
+    return context, front, left, right
+```
+
+### `sanitize_ranges()`
+
+- Iterates through every LiDAR range.
+- Replaces `NaN` and positive/negative infinity with `MAX_RANGE`.
+- Clips finite readings to `[MIN_RANGE, MAX_RANGE]`.
+- Produces a clean list usable by sector extraction.
+- This prevents NumPy NaN propagation and invalid context values.
+
+### `add_sensor_noise()`
+
+- If noise and dropout are both disabled, returns a copy of the input.
+- For each ray, a random draw may trigger dropout.
+- Dropout replaces the reading with an extreme minimum or maximum using `np.random.choice`.
+- Otherwise the reading receives Gaussian noise with mean zero and standard deviation `noise_std`.
+- The final result is clipped again.
+- This models sensor uncertainty for ablation experiments rather than assuming the LiDAR is perfect.
+
+### `extract_sectors()`
+
+- If the scan is empty, returns a unit bias vector and maximum clearances.
+- Front rays combine the beginning and ending slices of the circular scan.
+- Left and right ray slices are separate side sectors.
+- `sector_dist()` takes the 10th percentile:
+
+\[
+d_{sector}=P_{10}(\text{distances in sector})
+\]
+
+The 10th percentile is conservative: it does not ignore a majority of close readings or allow a raw minimum from a single noisy ray to dominate. It is also more stable than applying `min()` to a noisy sector for the reward. The code normalizes each distance by `MAX_RANGE`.
+
+The output context is:
+
+\[
+x=
+\begin{bmatrix}
+1.0\\
+front/3.5\\
+left/3.5\\
+right/3.5
+\end{bmatrix}
+\]
+
+This is a NumPy shape `(4, 1)` matrix.
+
+### Clean versus noisy distances
+
+The node first extracts clean sectors before noise is injected. Rewards and the front safety override use these clean values. The noisy sectors form the LinUCB context and make sensor robustness part of the experiment. This prevents Gaussian noise/dropout from directly changing the truth label used for learning.
+
+## 3.6 `contextual_bandit_nav/rewards.py`
+
+### Complete verbatim code
+
+```python
+from .config import (
+    ACTIONS,
+    COLLISION_FRONT_DIST,
+    COLLISION_PENALTY,
+    CORRIDOR_STRAIGHT_PENALTY,
+    CORRIDOR_TURN_REWARD,
+    ESCAPE_ARM_INDEX,
+    ESCAPE_ARM_REWARD,
+    FORWARD_REWARD_SCALE,
+    OPEN_FRONT_THRESHOLD,
+    SIDE_CLEARANCE_THRESHOLD,
+    SIDE_STRAIGHT_PENALTY,
+    SIDE_TURN_REWARD,
+    TIGHT_SIDE_THRESHOLD,
+    TURN_ANGULAR_THRESHOLD,
+    WALL_HUG_PENALTY,
+)
+
+
+def calculate_reward(
+    front, left, right, action_taken, actions=ACTIONS, post_obstacle=False
+):
+    linear_x, angular_z = actions[action_taken]
+    min_side = min(left, right)
+    is_turning = abs(angular_z) > TURN_ANGULAR_THRESHOLD
+
+    if front < COLLISION_FRONT_DIST:
+        return COLLISION_PENALTY
+
+    # Right after an obstacle, reward smart recovery instead of slamming Arm 0
+    if post_obstacle:
+        if action_taken == ESCAPE_ARM_INDEX:
+            return -0.5 if front < 0.35 else -2.5
+        if action_taken in (2, 3):  # Left or Right turn toward more clearance
+            better_side = left if action_taken == 2 else right
+            worse_side = right if action_taken == 2 else left
+            return 1.8 if better_side > worse_side + 0.08 else 0.8
+        if action_taken == 1:  # Slow Forward to probe out of clutter
+            return 1.2 if front >= 0.45 else 0.2
+        if action_taken == 0:  # Fast Forward right after obstacle is risky
+            return -1.5 if front < 0.85 else 0.6
+
+    if action_taken == ESCAPE_ARM_INDEX:
+        return ESCAPE_ARM_REWARD
+
+    if min_side < TIGHT_SIDE_THRESHOLD:
+        return WALL_HUG_PENALTY if not is_turning else WALL_HUG_PENALTY * 0.5
+
+    if front >= OPEN_FRONT_THRESHOLD and min_side < SIDE_CLEARANCE_THRESHOLD:
+        return SIDE_TURN_REWARD if is_turning else SIDE_STRAIGHT_PENALTY
+
+    if min(front, min_side) < SIDE_CLEARANCE_THRESHOLD:
+        return CORRIDOR_TURN_REWARD if is_turning else CORRIDOR_STRAIGHT_PENALTY
+
+    return linear_x * FORWARD_REWARD_SCALE
+```
+
+### Explanation
+
+- `linear_x, angular_z` are unpacked from the chosen action tuple.
+- `min_side = min(left, right)` is the smaller side clearance.
+- `is_turning` identifies angular actions using `TURN_ANGULAR_THRESHOLD`.
+- Front clearance below `0.22 m` produces `-10.0`.
+- `post_obstacle=True` rewards a turn toward the more-open side, slow probing, or a justified escape.
+- Arm 4 normally receives `-2.0`, discouraging voluntary reverse/pivot.
+- A tight side clearance receives `-1.2`, or `-0.6` when turning.
+- Open front with moderate side clearance rewards turning and penalizes straight travel.
+- Corridor geometry rewards turns and penalizes straight travel.
+- Fully open geometry rewards forward motion by `linear_x × 10`.
+- The final branch means Arm 0 receives `2.2`, Arm 1 receives `1.0`, and no reward for turning unless a special branch applies.
+
+## 3.7 `contextual_bandit_nav/linucb.py`
+
+### Complete verbatim code
+
+```python
+import os
+import pickle
+import numpy as np
+
+
+class LinUCBModel:
+    """Online Linear Upper Confidence Bound model with pickle persistence."""
+
+    def __init__(self, n_arms, n_features, alpha=1.3):
+        self.n_arms = n_arms
+        self.n_features = n_features
+        self.alpha = alpha
+        self.reset()
+
+    def reset(self):
+        self.A = [np.identity(self.n_features) for _ in range(self.n_arms)]
+        self.b = [np.zeros((self.n_features, 1)) for _ in range(self.n_arms)]
+
+    def choose_action(self, x):
+        scores = []
+        for a in range(self.n_arms):
+            a_inv = np.linalg.inv(self.A[a])
+            theta = a_inv @ self.b[a]
+            ucb = float((theta.T @ x) + self.alpha * np.sqrt(x.T @ a_inv @ x))
+            scores.append(ucb)
+        return int(np.argmax(scores))
+
+    def choose_recovery_action(self, x, front, left, right, alpha_override=None):
+        alpha = self.alpha if alpha_override is None else alpha_override
+        scores = []
+        for a in range(self.n_arms):
+            a_inv = np.linalg.inv(self.A[a])
+            theta = a_inv @ self.b[a]
+            ucb = float((theta.T @ x) + alpha * np.sqrt(x.T @ a_inv @ x))
+
+            # Geometry-aware tie-breakers for post-obstacle recovery
+            if a == 2:      # Turn Left
+                ucb += 0.6 if left > right + 0.05 else -0.2
+            elif a == 3:    # Turn Right
+                ucb += 0.6 if right > left + 0.05 else -0.2
+            elif a == 1:    # Slow Forward
+                ucb += 0.4 if 0.40 <= front < 0.90 else -0.4
+            elif a == 4:    # Reverse + Pivot
+                ucb += 0.8 if (front < 0.30 and min(left, right) < 0.30) else -1.0
+            elif a == 0:    # Fast Forward
+                ucb -= 1.2 if front < 0.85 else 0.0
+
+            scores.append(ucb)
+        return int(np.argmax(scores))
+
+    def update(self, action, x, reward):
+        self.A[action] += x @ x.T
+        self.b[action] += reward * x
+
+    def save(self, model_path):
+        os.makedirs(os.path.dirname(model_path), exist_ok=True)
+        with open(model_path, 'wb') as f:
+            pickle.dump({'A': self.A, 'b': self.b}, f)
+
+    def load_if_compatible(self, model_path):
+        if not os.path.exists(model_path):
+            return False
+
+        with open(model_path, 'rb') as f:
+            saved = pickle.load(f)
+
+        A = saved.get('A')
+        b = saved.get('b')
+        if (
+            isinstance(A, list)
+            and isinstance(b, list)
+            and len(A) == self.n_arms
+            and len(b) == self.n_arms
+            and all(mat.shape == (self.n_features, self.n_features) for mat in A)
+            and all(vec.shape == (self.n_features, 1) for vec in b)
+        ):
+            self.A = A
+            self.b = b
+            return True
+
+        return False
+```
+
+### LinUCB mathematics
+
+Each arm starts with:
+
+\[
+A_a=I_4,\qquad b_a=\mathbf0_{4\times1}
+\]
+
+For a selected arm `a`, context `x`, and reward `r`:
+
+\[
+A_a \leftarrow A_a+xx^T
+\]
+
+\[
+b_a \leftarrow b_a+rx
+\]
+
+The estimated coefficient vector is:
+
+\[
+\theta_a=A_a^{-1}b_a
+\]
+
+The upper confidence bound is:
+
+\[
+\mathrm{UCB}_a(x)=\theta_a^Tx+\alpha\sqrt{x^TA_a^{-1}x}
+\]
+
+- `theta.T @ x` predicts reward.
+- `alpha * sqrt(...)` is the exploration bonus.
+- A larger alpha encourages less-certain arms.
+- `np.argmax(scores)` chooses the index with the largest UCB.
+- Because `A` accumulates observations, uncertainty can decrease. If reward shaping is weak, this can lead to exploitation and policy collapse onto a repeatedly rewarded arm.
+
+### Method explanations
+
+- `reset()` creates one independent identity `A` and one zero `b` vector per arm.
+- `choose_action()` calculates LinUCB for all arms.
+- `choose_recovery_action()` adds geometry bonuses for left/right turns, slow forward, reverse/pivot, and fast-forward risk.
+- `update()` updates only the arm that was selected.
+- `save()` creates the model directory and pickles `A` and `b`.
+- `load_if_compatible()` rejects old models with wrong arm counts or matrix/vector shapes.
+
+## 3.8 `contextual_bandit_nav/logger.py`
+
+### Complete verbatim code
+
+```python
+import csv
+import os
+
+
+class TelemetryLogger:
+    """Appends per-step navigation and reward telemetry to CSV."""
+
+    HEADERS = [
+        'step', 'front_dist', 'left_dist', 'right_dist',
+        'action', 'reward', 'cumulative_reward',
+    ]
+
+    def __init__(self, csv_path):
+        self.csv_path = csv_path
+        os.makedirs(os.path.dirname(csv_path), exist_ok=True)
+        if not os.path.exists(self.csv_path):
+            with open(self.csv_path, mode='w', newline='') as f:
+                csv.writer(f).writerow(self.HEADERS)
+
+    def log_step(self, step, front, left, right, action, reward, cumulative_reward):
+        with open(self.csv_path, mode='a', newline='') as f:
+            csv.writer(f).writerow([
+                step,
+                round(front, 3),
+                round(left, 3),
+                round(right, 3),
+                action,
+                round(reward, 3),
+                round(cumulative_reward, 3),
+            ])
+```
+
+### Explanation
+
+- `HEADERS` defines the seven CSV columns.
+- `__init__()` creates the parent directory and writes the header only when the file is absent.
+- `log_step()` opens the file in append mode.
+- Distances and rewards are rounded to three decimals.
+- `action` is an integer arm index.
+- Existing files are retained, allowing one run to continue where another left off only if the model and CSV are intentionally reused.
+
+## 3.9 `contextual_bandit_nav/bandit_node.py`
+
+### Complete verbatim code
+
+```python
+#!/usr/bin/env python3
+import os
+
+import rclpy
+from rclpy.node import Node
+from sensor_msgs.msg import LaserScan
+from geometry_msgs.msg import TwistStamped
+
+from .config import (
+    ACTIONS,
+    CSV_FILENAME,
+    DEFAULT_ALPHA,
+    DEFAULT_DROPOUT_PROB,
+    DEFAULT_NOISE_STD,
+    ESCAPE_ARM_INDEX,
+    LOG_DIR,
+    MAX_RANGE,
+    MODEL_DIR,
+    MODEL_FILENAME,
+    N_ARMS,
+    N_FEATURES,
+    SAFETY_OVERRIDE_FRONT_DIST,
+)
+from .linucb import LinUCBModel
+from .logger import TelemetryLogger
+from .rewards import calculate_reward
+from .sensors import add_sensor_noise, extract_sectors, sanitize_ranges
+
+
+class ContextualBanditNav(Node):
+    def __init__(self):
+        super().__init__('contextual_bandit_nav')
+
+        self.scan_sub = self.create_subscription(
+            LaserScan, '/scan', self.scan_callback, 10
+        )
+        self.cmd_pub = self.create_publisher(TwistStamped, '/cmd_vel', 10)
+
+        self.actions = ACTIONS
+        self.noise_std = DEFAULT_NOISE_STD
+        self.dropout_prob = DEFAULT_DROPOUT_PROB
+
+        self.csv_path = os.path.join(LOG_DIR, CSV_FILENAME)
+        self.model_path = os.path.join(MODEL_DIR, MODEL_FILENAME)
+
+        self.model = LinUCBModel(
+            n_arms=N_ARMS,
+            n_features=N_FEATURES,
+            alpha=DEFAULT_ALPHA,
+        )
+        if self.model.load_if_compatible(self.model_path):
+            self.get_logger().info(f'Loaded existing model from {self.model_path}')
+        else:
+            if os.path.exists(self.model_path):
+                self.get_logger().warn(
+                    'Existing model shape mismatch; initialized fresh LinUCB model.'
+                )
+            else:
+                self.get_logger().info('Initialized new LinUCB model.')
+
+        self.logger_csv = TelemetryLogger(self.csv_path)
+
+        self.prev_context = None
+        self.prev_action = None
+        self.step_count = 0
+        self.cumulative_reward = 0.0
+        self.escape_ticks_remaining = 0
+        self.post_obstacle_ticks = 0
+        self.last_was_obstacle = False
+
+        self.get_logger().info(
+            'Contextual Bandit Navigation Node Started (modular TwistStamped)!'
+        )
+
+    def publish_cmd(self, linear_x, angular_z):
+        if not rclpy.ok():
+            return
+        msg = TwistStamped()
+        msg.header.stamp = self.get_clock().now().to_msg()
+        msg.header.frame_id = 'base_link'
+        msg.twist.linear.x = float(linear_x)
+        msg.twist.angular.z = float(angular_z)
+        try:
+            self.cmd_pub.publish(msg)
+        except Exception:
+            pass
+
+    def scan_callback(self, msg):
+        clean_ranges = sanitize_ranges(msg.ranges, max_range=MAX_RANGE)
+        _, clean_front, clean_left, clean_right = extract_sectors(
+            clean_ranges, max_range=MAX_RANGE
+        )
+
+        noisy_ranges = add_sensor_noise(
+            clean_ranges,
+            noise_std=self.noise_std,
+            dropout_prob=self.dropout_prob,
+            max_range=MAX_RANGE,
+        )
+        context, front, left, right = extract_sectors(
+            noisy_ranges, max_range=MAX_RANGE
+        )
+
+        if self.prev_context is not None and self.prev_action is not None:
+            reward = calculate_reward(
+                clean_front, clean_left, clean_right, self.prev_action, self.actions
+            )
+            self.model.update(self.prev_action, self.prev_context, reward)
+
+            self.step_count += 1
+            self.cumulative_reward += reward
+            self.logger_csv.log_step(
+                self.step_count,
+                front,
+                left,
+                right,
+                self.prev_action,
+                reward,
+                self.cumulative_reward,
+            )
+
+            if self.step_count % 20 == 0:
+                self.get_logger().info(
+                    f'Step {self.step_count} | Front: {front:.2f}m | '
+                    f'Action: {self.prev_action} | Reward: {reward:.2f} | '
+                    f'Total: {cumulative_reward:.2f}'
+                )
+
+        if clean_front < SAFETY_OVERRIDE_FRONT_DIST:
+            lin_x, ang_z = self.actions[ESCAPE_ARM_INDEX]
+            self.publish_cmd(lin_x, ang_z)
+            self.prev_context = None
+            self.prev_action = None
+            return
+
+        action = self.model.choose_action(context)
+        lin_x, ang_z = self.actions[action]
+        self.publish_cmd(lin_x, ang_z)
+
+        self.prev_context = context
+        self.prev_action = action
+
+    def stop_robot(self):
+        self.publish_cmd(0.0, 0.0)
+
+    def save_model(self):
+        self.model.save(self.model_path)
+        if rclpy.ok():
+            self.get_logger().info(f'Saved trained model to {self.model_path}')
+
+
+def main(args=None):
+    rclpy.init(args=args)
+    node = ContextualBanditNav()
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        if rclpy.ok():
+            node.get_logger().info('Shutting down node...')
+    finally:
+        try:
+            if rclpy.ok():
+                node.stop_robot()
+        except Exception:
+            pass
+        node.save_model()
+        if rclpy.ok():
+            node.destroy_node()
+            rclpy.shutdown()
+
+
+if __name__ == '__main__':
+    main()
+```
+
+### Node line explanations
+
+- `#!/usr/bin/env python3` identifies a Python executable for ROS entry-point launch.
+- `super().__init__('contextual_bandit_nav')` creates the named ROS node.
+- The scan subscription listens on `/scan` with a queue depth of 10.
+- The publisher sends `TwistStamped` on `/cmd_vel`.
+- `noise_std` and `dropout_prob` are instance variables used in callback.
+- `LinUCBModel` starts with 5 arms, 4 features, and alpha 1.6.
+- `load_if_compatible()` may continue from a prior model.
+- `TelemetryLogger` creates or opens `logs/bandit_data.csv`.
+- `prev_context` and `prev_action` implement delayed learning. The action is updated when the next scan arrives.
+- `escape_ticks_remaining`, `post_obstacle_ticks`, and `last_was_obstacle` are recovery-state fields, but the current callback does not yet drive a full recovery state machine.
+
+### `publish_cmd()`
+
+- `rclpy.ok()` prevents publishing after ROS context shutdown.
+- `TwistStamped` provides both a timestamp and frame identity.
+- `header.stamp` comes from the node clock.
+- `header.frame_id` is `base_link`.
+- Linear and angular values are floats.
+- The publish call is guarded with `try/except`.
+
+### `scan_callback()`
+
+1. Sanitize the raw scan.
+2. Extract clean front/left/right distances.
+3. Inject Gaussian noise and dropout.
+4. Extract noisy context and noisy distances.
+5. If a prior action exists, calculate a clean-distance reward and update LinUCB.
+6. Increment and log step/cumulative reward.
+7. If clean front is below `0.24 m`, publish Arm 4, clear previous action/context, and return.
+8. Otherwise, choose a normal action with `choose_action()`, publish it, and save it for the next callback.
+
+This is delayed one-step learning:
+
+```text
+Scan t: choose Arm a, publish it
+Robot moves
+Scan t+1: calculate reward from clean geometry
+Update Arm a using context from Scan t
+Choose a new Arm
+```
+
+### Shutdown behavior
+
+- `stop_robot()` publishes `(0.0, 0.0)`.
+- `save_model()` saves `A` and `b` to the model directory.
+- Ctrl+C raises `KeyboardInterrupt` from `rclpy.spin()`.
+- `finally:` stops the robot and saves the model even during shutdown.
+- `rclpy.ok()` guards publication, logging, and node destruction.
+
+There is a current source-code issue in the 20-step log line:
+
+```python
+f'Total: {cumulative_reward:.2f}'
+```
+
+The class stores `self.cumulative_reward`, not a local `cumulative_reward`. Every 20 steps this can raise `NameError: name 'cumulative_reward' is not defined`. The correct line is:
+
+```python
+f'Total: {self.cumulative_reward:.2f}'
+```
+
+---
+
+## 4. Problems, Root Causes, and Code Changes
+
+| Issue / Symptom | Root Cause | Code Change / Fix |
+|---|---|---|
+| Heredoc text (`cat << 'EOF'`, `EOF`, `chmod +x`) appeared in Python files and caused `SyntaxError` | Terminal editing text was pasted directly into source instead of being kept around the shell command. | Keep heredoc markers outside Python source; edit source with patch/tools or VS Code, and run `chmod +x` only on executable scripts in the terminal. |
+| VS Code showed missing `rclpy`/`numpy` warnings | VS Code was opened from a Windows host path or selected a Windows Python interpreter instead of WSL/Jazzy Python. | Open with `code ~/ros2_ws` from WSL and select the WSL Python interpreter with ROS packages. Source Jazzy. |
+| Robot did not move or `/cmd_vel` showed mixed `Twist`/`TwistStamped` types | ROS 2 Jazzy topics and bridges were mixed between plain and stamped velocity message classes. | Standardized on `TwistStamped`, added the stamped header/frame, and used one publisher type throughout. |
+| Rewards free-fell to `-10.0` every step | `0.05 m` dropout and raw sector/minimum behavior could make clean open space look as if it were a collision. | Added pre-noise clean sectors for reward/safety, percentile aggregation, clipping, and dropout only in the learning context. |
+| Side-ray pillar trap produced continuous spinning and `Total < -4000` | Reward handling treated side rays or corridor geometry too aggressively and had no strong recovery or wall-hug penalty. | Rebalanced reward branches, centralized thresholds, added wall-hug handling and Arm 4. |
+| `NameError: name 'min_side' is not defined` after reward refactoring | Reward refactoring removed or moved `min_side` while later branches still referenced it. | Added `min_side = min(left, right)` once before all reward branches. |
+| Wall-pinning and lock-in onto Arm 0 | Fast forward remained locally rewarded and the model had insufficient exploration/escape. | Added Arm 4 reverse/pivot, raised `DEFAULT_ALPHA` to `1.6`, and added clean-front `0.24 m` safety override. |
+| `RCLError: Failed to publish: publisher's context is invalid` during Ctrl+C | Publishing or logging could continue after ROS context teardown; model saving could be skipped. | Added `rclpy.ok()` guards and `try/except`; moved model save and robot stop into `finally:`. |
+| Missing `package.xml` build failure | A package cannot be built or discovered without a valid ament package manifest. | Added format-3 `package.xml` with name, dependencies, license, and `ament_python` export. |
+| Wall-hugging/reward-hacking loops after refactoring | Repeated wall-edge or single-arm behavior could collect favorable rewards. | Rebalanced `rewards.py`, centralized thresholds in `config.py`, added `WALL_HUG_PENALTY`, penalized voluntary Arm 4, and raised alpha. |
+| Missing `pandas`/`matplotlib` during plotting | WSL Ubuntu did not have the analysis packages. | Installed `python3-pandas` and `python3-matplotlib` with apt. |
+| Exploration-to-exploitation collapse back to Arm 0/Arm 2 | As `A` grew, the uncertainty term decreased and one historically rewarded arm could dominate. | Raised alpha, retained varied rewards, added Arm 4 and safety override, and added geometry-aware recovery support. |
+| Post-obstacle recovery enhancement | The node could settle back onto a prior wall-following arm immediately after an obstacle. | Added recovery constants, `choose_recovery_action()`, post-obstacle reward branches, Arm 4, and turn tie-breakers. Full state-machine activation requires the node to call recovery logic and update hold/cooldown fields. |
+
+---
+
+## 5. Commands Reference
+
+### 5.1 Build and source
+
+```bash
+cd ~/ros2_ws
+colcon build --packages-select contextual_bandit_nav --symlink-install
+source ~/ros2_ws/install/setup.bash
+```
+
+Full workspace build:
+
+```bash
+cd ~/ros2_ws
+colcon build --symlink-install
+source ~/ros2_ws/install/setup.bash
+```
+
+### 5.2 Launch Gazebo
+
+```bash
+export TURTLEBOT3_MODEL=burger
+ros2 launch turtlebot3_gazebo turtlebot3_world.launch.py
+```
+
+### 5.3 Run the node
+
+```bash
+source ~/ros2_ws/install/setup.bash
+ros2 run contextual_bandit_nav bandit_node
+```
+
+Press `Ctrl+C` to trigger shutdown handling.
+
+### 5.4 Archive/reset telemetry and model
+
+Archive:
+
+```bash
+mkdir -p ~/ros2_ws/archive_good_run
+cp ~/ros2_ws/logs/bandit_data.csv \
+  ~/ros2_ws/archive_good_run/bandit_data_$(date +%Y%m%d_%H%M%S).csv
+cp ~/ros2_ws/models/bandit_model.pkl \
+  ~/ros2_ws/archive_good_run/bandit_model_$(date +%Y%m%d_%H%M%S).pkl
+```
+
+Start a fresh run by deleting old files:
+
+```bash
+rm -f ~/ros2_ws/logs/bandit_data.csv
+rm -f ~/ros2_ws/models/bandit_model.pkl
+```
+
+Preserve old filenames instead:
+
+```bash
+mv ~/ros2_ws/logs/bandit_data.csv ~/ros2_ws/logs/bandit_data_previous.csv
+mv ~/ros2_ws/models/bandit_model.pkl ~/ros2_ws/models/bandit_model_previous.pkl
+```
+
+Avoid `: > bandit_data.csv` for a new run because it leaves an existing headerless/ambiguous file state; deleting it lets `TelemetryLogger` recreate the header.
+
+### 5.5 Debugging
+
+```bash
+ps aux | grep bandit_node
+ls -la ~/ros2_ws/models ~/ros2_ws/logs
+find ~/ros2_ws -name "*.pkl"
+```
+
+Topic checks:
+
+```bash
+ros2 topic info -v /cmd_vel
+ros2 topic echo /cmd_vel --once
+ros2 topic hz /scan
+```
+
+### 5.6 Install analysis tools
+
+```bash
+sudo apt install -y python3-pandas python3-matplotlib
+```
+
+### 5.7 Analyze with pandas
+
+Default CSV:
+
+```bash
+python3 ~/ros2_ws/plot_bandit.py
+```
+
+Specific CSV:
+
+```bash
+python3 ~/ros2_ws/plot_bandit.py ~/ros2_ws/archive_good_run/bandit_data_1.csv
+```
+
+Text summary in a pandas REPL:
+
+```python
+import pandas as pd
+
+df = pd.read_csv("/home/likhith/ros2_ws/logs/bandit_data.csv")
+print(df.head())
+print(df.tail())
+print(df.groupby("action")[["reward"]].agg(["count", "mean", "sum"]))
+print("Final cumulative reward:", df["cumulative_reward"].iloc[-1])
+```
+
+### 5.8 Built-in `csv` fallback
+
+```bash
+python3 - <<'PY'
+import csv
+
+path = "/home/likhith/ros2_ws/logs/bandit_data.csv"
+step_count = 0
+total_reward = 0.0
+counts = {}
+
+with open(path, newline="") as f:
+    reader = csv.DictReader(f)
+    for row in reader:
+        step_count += 1
+        reward = float(row["reward"])
+        action = int(row["action"])
+        total_reward += reward
+        counts[action] = counts.get(action, 0) + 1
+
+print("steps:", step_count)
+print("summed reward:", round(total_reward, 3))
+print("action counts:", dict(sorted(counts.items())))
+PY
+```
+
+This fallback requires no pandas or matplotlib. It summarizes rows and action counts.
+
+---
+
+## 6. Viva Summary
+
+### End-to-end flow
+
+```text
+/scan
+  -> sanitize NaN/Inf and clip values
+  -> extract clean front/left/right distances
+  -> add noise and dropout
+  -> normalize sectors into a 4-feature context
+  -> LinUCB chooses an arm
+  -> publish TwistStamped on /cmd_vel
+  -> receive the next scan
+  -> reward the previous arm using clean distances
+  -> update A and b
+  -> append the CSV row
+  -> save the model at shutdown
+```
+
+### LinUCB in beginner-friendly terms
+
+- `A[a]` tracks how much information has been collected for arm `a`.
+- `b[a]` tracks reward-weighted context observations.
+- `theta = inv(A) @ b` estimates the context-to-reward relationship.
+- The UCB adds an uncertainty bonus.
+- A high predicted reward pulls an arm toward exploitation.
+- A high uncertainty bonus pulls an arm toward exploration.
+- `alpha` is the balance knob.
+- The safety override is separate from learning and stops critical front collisions before normal action selection.
